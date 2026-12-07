@@ -55,11 +55,17 @@ beets import (import_approved.sh, systemd timer: music-import.timer, every 30min
 
 ## Database
 
-SQLite, single `queue` table (plus `scan_status` for progress reporting).
-Both `recognize.py` and `server.py` run idempotent schema migrations on
-every connection, so pulling a newer version of either script never
-requires a manual `ALTER TABLE` — new columns are added automatically if
-missing.
+SQLite (WAL mode): the `queue` table, plus `scan_status` (progress and
+pause/purge signalling), `settings` (detector configuration edited from the
+web UI) and `file_quarantine` (deleted tracks kept restorable).
+
+Schema changes are versioned SQL files in `migrations/`, applied by
+`migrate.py` (run by `music-migrate.service`, which both long-running
+services require). Each migration is applied in one transaction together with
+its `schema_version` row, so a failure leaves the schema untouched, and a
+backup of the database is written next to it (`*.pre-migrate-*.bak`, newest
+three kept) before anything pending is applied. Neither `recognize.py` nor
+`server.py` changes the schema.
 
 ## Why files aren't moved until approval
 

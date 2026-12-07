@@ -172,6 +172,17 @@ cp /opt/music-intake-src/config/secrets.env.example \
 chmod 600 \
    /opt/music-intake/config/secrets.env
 
+# The template ships placeholder credentials. Replace them with random ones so
+# a fresh container never runs with a publicly known password or signing key
+# (the review UI also refuses to start while the placeholders are present).
+UI_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+UI_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+sed -i \
+  -e "s|^MUSIC_INTAKE_PASSWORD=.*|MUSIC_INTAKE_PASSWORD=${UI_PASSWORD}|" \
+  -e "s|^MUSIC_INTAKE_SECRET_KEY=.*|MUSIC_INTAKE_SECRET_KEY=${UI_SECRET_KEY}|" \
+  /opt/music-intake/config/secrets.env
+unset UI_PASSWORD UI_SECRET_KEY
+
 chown musicintake:musicintake \
    /opt/music-intake/config/secrets.env \
    /opt/music-intake/config/scan_roots.txt
@@ -293,14 +304,14 @@ msg_ok "Services enabled and started"
 
 msg_info "Setup notes"
 
-echo -e "  Edit:"
-echo -e "  /opt/music-intake/config/secrets.env"
+echo -e "  Review UI login (generated for this container):"
+echo -e "  grep MUSIC_INTAKE_ /opt/music-intake/config/secrets.env"
 echo ""
-echo -e "  Required:"
-echo -e "  ACOUSTID_API_KEY=<your_key>"
+echo -e "  The UI listens on 127.0.0.1 only. To reach it over the LAN set"
+echo -e "  MUSIC_INTAKE_HOST=0.0.0.0 in that file, restrict access with a"
+echo -e "  firewall/VPN, then: systemctl restart music-review-ui.service"
 echo ""
-echo -e "  Then restart:"
-echo -e "  systemctl restart music-recognize.service"
+echo -e "  Then open the Settings page and enter your AcoustID API key."
 
 msg_ok "Setup notes displayed"
 

@@ -129,7 +129,10 @@ function update_script() {
 
   msg_info "Running Database Migrations"
   # Run the migrations using the application venv binary to apply pending schemas
-  /opt/music-intake/venv/bin/python3 /opt/music-intake/migrate.py
+  # Run as the service user so SQLite's -wal/-shm files are never created
+  # root-owned. migrate.py takes a database backup first when there is
+  # anything pending (some migrations cannot be undone by reverting code).
+  runuser -u musicintake -- /opt/music-intake/venv/bin/python3 /opt/music-intake/migrate.py
   msg_ok "Database Schema Synchronized"
 
   msg_info "Starting Services"
@@ -171,14 +174,13 @@ echo -e "${TAB}   pct set ${CTID} -mp1 /path/to/managed,mp=/mnt/nas-intake"
 echo -e "${TAB}3. Configure scan roots:"
 echo -e "${TAB}   /opt/music-intake/config/scan_roots.txt"
 
-echo -e "${TAB}4. Configure secrets:"
-echo -e "${TAB}   /opt/music-intake/config/secrets.env"
+echo -e "${TAB}4. Review UI login was generated for this container:"
+echo -e "${TAB}   pct exec ${CTID} -- grep MUSIC_INTAKE_ /opt/music-intake/config/secrets.env"
+echo -e "${TAB}   The UI listens on 127.0.0.1 only - to use the URL above, set"
+echo -e "${TAB}   MUSIC_INTAKE_HOST=0.0.0.0 in that file (restrict access with a firewall/VPN)"
+echo -e "${TAB}   and restart music-review-ui.service."
 
-echo -e "${TAB}   Required:"
-echo -e "${TAB}   ACOUSTID_API_KEY=<your_key>"
-
-echo -e "${TAB}5. Restart recognition service:"
-echo -e "${TAB}   pct exec ${CTID} -- systemctl restart music-recognize.service"
+echo -e "${TAB}5. Open the Settings page and enter your AcoustID API key."
 
 echo -e ""
 

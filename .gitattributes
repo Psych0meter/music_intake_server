@@ -1,0 +1,4 @@
+# Keep line endings identical on every checkout (Windows clones otherwise show
+# whole-file diffs, and CRLF breaks shell scripts and SQL migrations on Linux).
+# After pulling this, run once:  git add --renormalize . && git commit
+* text=auto eol=lf

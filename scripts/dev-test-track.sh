@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 # Runs one audio file through every stage of the identification pipeline
 # individually (SongRec, AcoustID, and the Whisper+Genius lyrics fallback

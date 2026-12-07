@@ -714,7 +714,7 @@
       if (action === 'delete') {
         const row = document.getElementById(`row-${id}`) || document.getElementById(`mrow-${id}`);
         const filename = row ? row.querySelector('.font-medium')?.textContent || `track ${id}` : `track ${id}`;
-        if (!confirm(`Delete "${filename}"?\n\nThis will permanently remove the file from disk!`)) {
+        if (!confirm(`Delete "${filename}"?\n\nThe file is moved to quarantine; restore it from History > Recently deleted.`)) {
           return;
         }
       }
@@ -750,7 +750,7 @@
       
       // For delete action, ask for confirmation
       if (action === 'delete') {
-        if (!confirm(`Delete ${selectedIds.size} selected track(s)?\n\nThis will permanently remove files from disk!`)) {
+        if (!confirm(`Delete ${selectedIds.size} selected track(s)?\n\nThe files are moved to quarantine; restore them from History > Recently deleted.`)) {
           return;
         }
       }
@@ -921,7 +921,7 @@
         return;
       }
       
-      if (!confirm(`Delete ${selected.length} selected duplicate(s)?\n\nThis will permanently remove the files from disk!`)) return;
+      if (!confirm(`Delete ${selected.length} selected duplicate(s)?\n\nThe files are moved to quarantine; restore them from History > Recently deleted.`)) return;
       
       try {
         const results = await Promise.allSettled(

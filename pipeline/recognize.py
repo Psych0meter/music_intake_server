@@ -46,7 +46,8 @@ _ACOUSTID_MIN_INTERVAL = 1.0 / 3.0
 _acoustid_rate_lock = threading.Lock()
 _acoustid_last_request = 0.0
 
-APP_ROOT = Path("/opt/music-intake")
+# Overridable so the daemon (and its tests) can run against a scratch directory.
+APP_ROOT = Path(os.environ.get("MUSIC_INTAKE_ROOT", "/opt/music-intake"))
 SCAN_ROOTS_FILE = APP_ROOT / "config" / "scan_roots.txt"
 DB_PATH = Path(os.environ.get("MUSIC_DB_PATH", APP_ROOT / "db" / "queue.sqlite3"))
 
@@ -121,7 +122,7 @@ def setup_logging():
     logger = logging.getLogger('recognize')
     logger.setLevel(logging.INFO)
 
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = APP_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
     # File handler with rotation
@@ -180,32 +181,25 @@ def discover_files():
             logger.error(f"Error scanning {root}: {e}")
     return files
 
-def batch_already_queued(conn, filepaths):
-    """Filepaths already present in the queue, regardless of whether they
-    previously errored. A file that failed once (corrupt, unreadable,
-    permission denied, etc.) must NOT be silently retried on every ~15s
-    poll forever - that turns one bad file into a permanent CPU-burning
+def load_known_mtimes(conn):
+    """{filepath: mtime} for every file already in the queue, whatever its
+    status - including files that errored. A file that failed once (corrupt,
+    unreadable, permission denied, ...) must NOT be silently retried on every
+    ~15s poll forever; that turns one bad file into a permanent CPU-burning
     loop that never lets the scan finish. Retrying an errored file is
-    explicit: either the user clicks Rescan in the review UI (which
-    deletes the row, so it looks "new" again next cycle), or the file's
-    mtime actually changes on disk (see is_changed below), e.g. because
-    they replaced/fixed it externally."""
-    if not filepaths:
-        return set()
-    path_strs = [str(f) for f in filepaths]
-    placeholders = ",".join("?" * len(path_strs))
-    query = f"SELECT filepath FROM queue WHERE filepath IN ({placeholders})"
-    rows = conn.execute(query, path_strs).fetchall()
-    return {row["filepath"] for row in rows}
+    explicit: either the user clicks Rescan in the review UI (which deletes
+    the row, so it looks "new" again next cycle), or the file's mtime
+    actually changes on disk, e.g. because they replaced/fixed it externally.
 
-def batch_get_mtimes(conn, filepaths):
-    if not filepaths:
-        return {}
-    path_strs = [str(f) for f in filepaths]
-    placeholders = ",".join("?" * len(path_strs))
-    query = f"SELECT filepath, mtime FROM queue WHERE filepath IN ({placeholders})"
-    rows = conn.execute(query, path_strs).fetchall()
-    return {row["filepath"]: row["mtime"] for row in rows}
+    This is a single full-table read rather than `WHERE filepath IN (...)`
+    over the discovered files: SQLite caps bound parameters (32766 on current
+    builds, 999 on old ones), so a library past that size made every cycle
+    fail with "too many SQL variables" and the scanner never made progress.
+    """
+    return {
+        row["filepath"]: row["mtime"]
+        for row in conn.execute("SELECT filepath, mtime FROM queue")
+    }
 
 def update_scan_status(conn, total, processed, current_file, reset_start=False):
     """reset_start=True marks the start of a new scan batch/pass and
@@ -295,8 +289,11 @@ def acoustid_lookup(filepath, api_key=None):
             _acoustid_last_request = time.monotonic()
 
         results = acoustid.match(api_key, str(filepath))
-        for score, rid, title, artist in results:
-            return artist, title, score
+        for score, _rid, title, artist in results:
+            # A recording can come back with neither field populated; keep
+            # looking instead of letting it mask a usable later result.
+            if title or artist:
+                return artist, title, score
     except acoustid.NoBackendError:
         logger.error("chromaprint/fpcalc not found on PATH")
     except acoustid.FingerprintGenerationError as e:
@@ -668,15 +665,20 @@ def scan_loop(poll_seconds=15):
 
             try:
                 all_files = discover_files()
-                queued_paths = batch_already_queued(conn, all_files)
-                queued_mtimes = batch_get_mtimes(conn, [Path(p) for p in queued_paths])
+                known_mtimes = load_known_mtimes(conn)
 
                 pending_files = []
                 for f in all_files:
                     f_str = str(f)
-                    f_mtime = f.stat().st_mtime
-                    is_new = f_str not in queued_paths
-                    is_changed = f_str in queued_mtimes and queued_mtimes[f_str] != f_mtime
+                    try:
+                        f_mtime = f.stat().st_mtime
+                    except OSError as stat_err:
+                        # Vanished or became unreadable between discovery and
+                        # now; skip it rather than aborting the whole cycle.
+                        logger.warning(f"Skipping {f}: {stat_err}")
+                        continue
+                    is_new = f_str not in known_mtimes
+                    is_changed = not is_new and known_mtimes[f_str] != f_mtime
                     if is_new or is_changed:
                         pending_files.append(f)
 

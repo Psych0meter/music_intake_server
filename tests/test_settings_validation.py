@@ -57,3 +57,14 @@ class SettingsValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SettingsCopiesTests(unittest.TestCase):
+    def test_app_and_pipeline_copies_stay_identical(self):
+        # The two services each deploy their own copy (the installer copies
+        # app/* and pipeline/* separately), so drift would silently give the
+        # web UI and the scanner different validation rules.
+        self.assertEqual(
+            (ROOT / "app" / "settings.py").read_bytes(),
+            (ROOT / "pipeline" / "settings.py").read_bytes(),
+        )

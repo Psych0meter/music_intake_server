@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import hmac
 import json
 import math
@@ -16,10 +17,13 @@ from flask import Flask, abort, jsonify, render_template, request, send_file, se
 from settings import get_settings, update_settings, SETTINGS_SCHEMA, SECRET_KEYS
 
 # --- Setup ---
-APP_ROOT = Path("/opt/music-intake")
+# Both roots default to the production layout; the environment overrides exist
+# so the app (and its tests) can run against a scratch directory.
+APP_ROOT = Path(os.environ.get("MUSIC_INTAKE_ROOT", "/opt/music-intake"))
+LOG_DIR = APP_ROOT / "logs"
 SCAN_ROOTS_FILE = APP_ROOT / "config" / "scan_roots.txt"
 DB_PATH = Path(os.environ.get("MUSIC_DB_PATH", APP_ROOT / "db" / "queue.sqlite3"))
-NAS_INTAKE = Path("/mnt/nas-intake")
+NAS_INTAKE = Path(os.environ.get("MUSIC_INTAKE_NAS", "/mnt/nas-intake"))
 APPROVED = NAS_INTAKE / "approved"
 REJECTED = NAS_INTAKE / "rejected"
 QUARANTINE = NAS_INTAKE / ".quarantine"
@@ -40,27 +44,42 @@ app.config.update(
 _AUTH_USERNAME = os.environ.get("MUSIC_INTAKE_USERNAME", "")
 _AUTH_PASSWORD = os.environ.get("MUSIC_INTAKE_PASSWORD", "")
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# config/secrets.env.example ships these markers; a deployment that still has
+# them is running with publicly known credentials, so treat it as unconfigured.
+_PLACEHOLDER_MARKER = "CHANGE_ME"
+
+
+def _credentials_configured():
+    secret = app.secret_key or ""
+    if not _AUTH_USERNAME or not _AUTH_PASSWORD or len(secret) < 32:
+        return False
+    return not any(
+        _PLACEHOLDER_MARKER in value
+        for value in (_AUTH_USERNAME, _AUTH_PASSWORD, secret)
+    )
+
+
+def _constant_time_equals(supplied, expected):
+    """Compare as UTF-8 bytes: hmac.compare_digest raises TypeError (a 500)
+    for str arguments containing non-ASCII characters."""
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 @app.before_request
 def protect_review_ui():
-    if (
-        not _AUTH_USERNAME
-        or not _AUTH_PASSWORD
-        or not app.secret_key
-        or len(app.secret_key) < 32
-    ):
+    if not _credentials_configured():
         app.logger.error(
             "Review UI unavailable: set MUSIC_INTAKE_USERNAME, "
-            "MUSIC_INTAKE_PASSWORD, and a 32+ character MUSIC_INTAKE_SECRET_KEY"
+            "MUSIC_INTAKE_PASSWORD, and a 32+ character MUSIC_INTAKE_SECRET_KEY "
+            "(values containing CHANGE_ME are template placeholders)"
         )
         return jsonify({"error": "Review UI authentication is not configured"}), 503
 
     auth = request.authorization
     supplied_user = auth.username if auth and auth.username else ""
     supplied_password = auth.password if auth and auth.password else ""
-    user_ok = hmac.compare_digest(supplied_user, _AUTH_USERNAME)
-    password_ok = hmac.compare_digest(supplied_password, _AUTH_PASSWORD)
+    user_ok = _constant_time_equals(supplied_user, _AUTH_USERNAME)
+    password_ok = _constant_time_equals(supplied_password, _AUTH_PASSWORD)
     if not auth or auth.type.lower() != "basic" or not (user_ok and password_ok):
         response = jsonify({"error": "Authentication required"})
         response.status_code = 401
@@ -94,7 +113,7 @@ def setup_logging():
     import logging
     from logging.handlers import RotatingFileHandler
 
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
 
     # Configure root logger (captures Flask logs)
@@ -183,13 +202,29 @@ def get_db():
     conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
+# Characters that are control codes, path separators, or rejected by SMB/CIFS
+# and Windows-style filesystems (a NAS mount is commonly one of those).
+_ILLEGAL_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f/\\<>:"|?*]')
+# Leaves room for a " (N)" collision suffix and the extension under the
+# usual 255-byte filename limit.
+_MAX_NAME_BYTES = 180
+
+
 def sanitize_filename(name):
+    """Make a tag value safe to use as one path component on the staging area.
+
+    Leading dots are replaced rather than kept: a hidden name such as
+    ".38 Special" would be skipped by beets' default `ignore: ['.*', ...]`,
+    so the approved file would never be imported.
+    """
     if not name:
         return ""
-    sanitized = re.sub(r'[\/\\\x00]', '_', str(name).strip())
-    if sanitized in (".", "..") or sanitized.startswith(".."):
-        return "_"
-    return sanitized
+    cleaned = _ILLEGAL_FILENAME_CHARS.sub("_", str(name)).strip()
+    cleaned = re.sub(r"^\.+", lambda m: "_" * len(m.group()), cleaned)
+    cleaned = cleaned.rstrip(". ")
+    if len(cleaned.encode("utf-8")) > _MAX_NAME_BYTES:
+        cleaned = cleaned.encode("utf-8")[:_MAX_NAME_BYTES].decode("utf-8", "ignore").rstrip(". ")
+    return cleaned
 
 def human_size(num_bytes):
     if num_bytes is None:
@@ -217,6 +252,37 @@ def relative_source(filepath_str):
     return filepath_str
 
 # --- Approve/Reject/Rescan Helpers ---
+def _safe_move(src, dest):
+    """Move a file so a half-written copy is never visible at `dest`.
+
+    The NAS source and the intake share are usually different mounts, where
+    shutil.move() degrades to copy-then-delete straight onto the final name -
+    the beets timer could import a partially copied file. On the same
+    filesystem a plain rename is atomic; across filesystems copy to a hidden
+    temporary name (beets ignores dotfiles) and rename into place at the end.
+    """
+    src, dest = Path(src), Path(dest)
+    try:
+        os.rename(src, dest)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    partial = dest.with_name(f".intake-{os.getpid()}-{time.time_ns()}.partial")
+    try:
+        shutil.copy2(src, partial)
+        os.replace(partial, dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    try:
+        src.unlink()
+    except OSError:
+        # Do not leave two copies behind if the original cannot be removed.
+        dest.unlink(missing_ok=True)
+        raise
+
+
 def _unique_dest(dest_file):
     """Return dest_file, or a "name (1).ext", "name (2).ext", ... variant
     if it already exists, so approving/rejecting a second file never
@@ -249,7 +315,7 @@ def _approve_one(conn, item_id):
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_file = _unique_dest(dest_dir / f"{title}{extension}")
-        shutil.move(str(src), str(dest_file))
+        _safe_move(src, dest_file)
     except Exception as e:
         return False, f"File system move failed: {e!s}"
     conn.execute("UPDATE queue SET status = 'approved' WHERE id = ?", (item_id,))
@@ -264,7 +330,7 @@ def _reject_one(conn, item_id):
         src = _managed_file(row["filepath"], load_scan_roots())
         REJECTED.mkdir(parents=True, exist_ok=True)
         dest = _unique_dest(REJECTED / src.name)
-        shutil.move(str(src), str(dest))
+        _safe_move(src, dest)
     except Exception as e:
         return False, f"Failed to move file to rejected: {e!s}"
     conn.execute("UPDATE queue SET status = 'rejected' WHERE id = ?", (item_id,))
@@ -292,7 +358,7 @@ def _delete_one(conn, item_id):
         quarantine_dir.mkdir(parents=False, exist_ok=False)
         quarantined = quarantine_dir / src.name
         try:
-            shutil.move(str(src), str(quarantined))
+            _safe_move(src, quarantined)
             conn.execute(
                 "INSERT INTO file_quarantine "
                 "(queue_id, original_filepath, quarantine_filepath, queue_data) "
@@ -305,7 +371,7 @@ def _delete_one(conn, item_id):
             conn.rollback()
             if quarantined.exists() and not src.exists():
                 src.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(quarantined), str(src))
+                _safe_move(quarantined, src)
             try:
                 quarantine_dir.rmdir()
             except OSError:
@@ -332,7 +398,7 @@ def _restore_quarantined(conn, quarantine_id):
             raise ValueError("Original path is outside configured music directories")
         original_parent.mkdir(parents=True, exist_ok=True)
         destination = _unique_dest(original_parent / original.name)
-        shutil.move(str(quarantined), str(destination))
+        _safe_move(quarantined, destination)
         try:
             data = json.loads(record["queue_data"])
             data.pop("id", None)
@@ -351,7 +417,7 @@ def _restore_quarantined(conn, quarantine_id):
             conn.rollback()
             if destination.exists() and not quarantined.exists():
                 quarantined.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(destination), str(quarantined))
+                _safe_move(destination, quarantined)
             raise
         try:
             quarantined.parent.rmdir()
@@ -608,7 +674,7 @@ def classify_log_level(line):
 
 @app.route("/logs")
 def view_logs():
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = LOG_DIR
     # Keys here double as the `name` passed to /api/clear-log/<name> and
     # /api/download-log/<name> (see logs.html) - they must match
     # KNOWN_LOG_NAMES below and the actual "<name>.log" filename. This
@@ -637,6 +703,16 @@ def view_logs():
 
     return render_template("logs.html", logs=logs)
 
+def _utc_iso(sqlite_timestamp):
+    """SQLite's CURRENT_TIMESTAMP is UTC without a zone marker, which
+    JavaScript's Date() would read as *local* time and skew the ETA by the
+    browser's UTC offset. Return an unambiguous ISO-8601 string instead."""
+    if not sqlite_timestamp:
+        return None
+    text = str(sqlite_timestamp)
+    return text if "T" in text else text.replace(" ", "T") + "Z"
+
+
 @app.route("/api/scan-status")
 def scan_status():
     conn = get_db()
@@ -658,7 +734,7 @@ def scan_status():
         "current_file": row["current_file"],
         "scanning": processed < total,
         "is_paused": is_paused,
-        "start_time": row["updated_at"] if row else None
+        "start_time": _utc_iso(row["updated_at"]),
     })
 
 @app.route("/api/scan/pause", methods=["POST"])
@@ -763,10 +839,15 @@ def get_duplicates(item_id):
         return jsonify({"error": "not found"}), 404
 
     filehash = row["filehash"]
-    rows = conn.execute(
-        "SELECT * FROM queue WHERE filehash = ? ORDER BY id",
-        (filehash,)
-    ).fetchall()
+    if filehash:
+        rows = conn.execute(
+            "SELECT * FROM queue WHERE filehash = ? ORDER BY id",
+            (filehash,)
+        ).fetchall()
+    else:
+        # Rows that failed to read have no hash and so no duplicates; "= NULL"
+        # would match nothing and the enriched[0] lookup below would raise.
+        rows = [row]
 
     enriched = []
     for r in rows:
@@ -829,21 +910,32 @@ def get_fuzzy_duplicates(item_id):
 
 @app.route("/api/approve-batch", methods=["POST"])
 def approve_batch():
-    payload = request.get_json() or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
     ids = payload.get("ids", [])
     edits = payload.get("edits", {})
+    if not isinstance(ids, list) or not isinstance(edits, dict):
+        return jsonify({"error": "'ids' must be a list and 'edits' an object"}), 400
+    try:
+        edit_rows = []
+        for item_id, fields in edits.items():
+            if not isinstance(fields, dict):
+                raise ValueError("each edit must be an object")
+            edit_rows.append((fields.get("artist"), fields.get("title"), fields.get("album"), int(item_id)))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid edits payload"}), 400
     conn = get_db()
     try:
-        for item_id, fields in edits.items():
-            conn.execute(
-                "UPDATE queue SET artist = ?, title = ?, album = ? WHERE id = ?",
-                (fields.get("artist"), fields.get("title"), fields.get("album"), int(item_id))
-            )
+        conn.executemany(
+            "UPDATE queue SET artist = ?, title = ?, album = ? WHERE id = ?", edit_rows
+        )
         conn.commit()
         results = _run_batch(conn, ids, _approve_one)
         return jsonify({"results": results})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        app.logger.exception("approve-batch failed")
+        return jsonify({"error": "Batch approval failed; see web.log"}), 500
     finally:
         conn.close()
 
@@ -950,7 +1042,7 @@ KNOWN_LOG_NAMES = {"recognize", "web", "beets-import"}
 @app.route("/api/clear-logs", methods=["POST"])
 def clear_all_logs():
     """Clear all log files."""
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = LOG_DIR
     log_files = ['recognize.log', 'web.log', 'beets-import.log']
     
     for log_file in log_files:
@@ -968,7 +1060,7 @@ def clear_log(name):
     """Clear a specific log file."""
     if name not in KNOWN_LOG_NAMES:
         return jsonify({"error": "unknown log"}), 404
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = LOG_DIR
     log_path = log_dir / f"{name}.log"
     
     try:
@@ -983,7 +1075,7 @@ def download_log(name):
     """Download a log file."""
     if name not in KNOWN_LOG_NAMES:
         return jsonify({"error": "unknown log"}), 404
-    log_dir = Path("/opt/music-intake/logs")
+    log_dir = LOG_DIR
     log_path = log_dir / f"{name}.log"
     
     try:

@@ -6,12 +6,18 @@ fast, deterministic, and do not require API keys, fpcalc, or Whisper.
 """
 
 import importlib
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+
+# recognize.py creates its log directory at import time; keep that out of /opt
+# so the suite runs without root and leaves nothing behind.
+os.environ.setdefault("MUSIC_INTAKE_ROOT", tempfile.mkdtemp(prefix="intake-test-"))
 
 # Stub AcoustID so importing the recognition pipeline does not require
 # the external package or access to the network.
